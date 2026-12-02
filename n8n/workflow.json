@@ -1,0 +1,383 @@
+{
+  "id": "m4rkbotInbound01",
+  "name": "M4rkBot: WhatsApp orders",
+  "active": false,
+  "nodes": [
+    {
+      "id": "inbound",
+      "name": "WhatsApp inbound",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "6d2c1f0e-5b7a-4c39-9a51-0f4b8e2d7a11",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "m4rkbot/inbound",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "m4rkbot-gateway",
+          "name": "M4rkBot gateway token"
+        }
+      }
+    },
+    {
+      "id": "parse-intent",
+      "name": "Parse intent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// n8n Code node \"Parse intent\" (mode: Run Once for Each Item).\n// Input: the normalized event the gateway posts. Output: intent, arguments and the SQL to run.\n// Every value that reaches SQL is escaped or validated here, because the n8n Microsoft SQL\n// node runs plain query strings.\n\nconst INTENTS = ['menu', 'order', 'status', 'cancel', 'help'];\n\nfunction normalize(text) {\n  return String(text ?? '')\n    .normalize('NFD')\n    .replace(/[̀-ͯ]/g, '')\n    .toLowerCase()\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\n// The Microsoft SQL node evaluates {{ ... }} inside the final query string, so user text must\n// never carry those braces: \"{{\" becomes \"{ {\" before quoting.\nfunction defuse(text) {\n  return String(text).replace(/\\{\\{/g, '{ {').replace(/\\}\\}/g, '} }');\n}\n\nfunction sqlString(value, maxLength) {\n  if (value === null || value === undefined) return 'NULL';\n  const text = defuse(String(value).slice(0, maxLength)).replace(/'/g, \"''\");\n  return `N'${text}'`;\n}\n\nfunction sqlInt(value) {\n  return Number.isSafeInteger(value) ? String(value) : 'NULL';\n}\n\nfunction detectIntent(text) {\n  const t = normalize(text);\n  if (!t) return { intent: 'help' };\n\n  if (/^(oi|ola|bom dia|boa tarde|boa noite|menu|cardapio|inicio)\\b/.test(t)) {\n    return { intent: 'menu' };\n  }\n\n  let m = t.match(/^(?:pedido|pedir|quero)\\s+(?:(\\d{1,3})\\s*(?:x|un|unidades?)?\\s+)?(?:de\\s+)?(.+)$/);\n  if (m) {\n    const quantity = m[1] ? Number(m[1]) : 1;\n    const productQuery = m[2].replace(/[^a-z0-9 ]/g, '').trim();\n    if (productQuery) return { intent: 'order', quantity, productQuery };\n  }\n\n  m = t.match(/^status(?:\\s+(?:do\\s+pedido\\s+)?#?(\\d{1,9}))?$/);\n  if (m) return { intent: 'status', orderId: m[1] ? Number(m[1]) : null };\n\n  m = t.match(/^cancelar(?:\\s+(?:o\\s+)?(?:pedido\\s+)?#?(\\d{1,9}))?$/);\n  if (m && m[1]) return { intent: 'cancel', orderId: Number(m[1]) };\n\n  return { intent: 'help' };\n}\n\nfunction parseIntent(event) {\n  const text = event.text ?? event.button_id ?? '';\n  const parsed = detectIntent(text);\n  const waId = String(event.wa_id ?? '').replace(/\\D/g, '').slice(0, 20);\n  const wa = sqlString(waId, 20);\n\n  let action = null;\n  if (parsed.intent === 'menu') action = 'EXEC dbo.usp_menu;';\n  if (parsed.intent === 'order') {\n    action =\n      `EXEC dbo.usp_create_order @wa_id = ${wa}, ` +\n      `@product_query = ${sqlString(parsed.productQuery, 80)}, @quantity = ${sqlInt(parsed.quantity)};`;\n  }\n  if (parsed.intent === 'status') {\n    action = `EXEC dbo.usp_order_status @wa_id = ${wa}, @order_id = ${sqlInt(parsed.orderId)};`;\n  }\n  if (parsed.intent === 'cancel') {\n    action = `EXEC dbo.usp_cancel_order @wa_id = ${wa}, @order_id = ${sqlInt(parsed.orderId)};`;\n  }\n\n  return {\n    message_id: String(event.message_id ?? ''),\n    wa_id: waId,\n    name: event.name ?? null,\n    text,\n    intent: parsed.intent,\n    route: INTENTS.indexOf(parsed.intent),\n    quantity: parsed.quantity ?? null,\n    product_query: parsed.productQuery ?? null,\n    order_id: parsed.orderId ?? null,\n    sql: {\n      register:\n        `EXEC dbo.usp_register_inbound @message_id = ${sqlString(event.message_id, 128)}, ` +\n        `@wa_id = ${wa}, @name = ${sqlString(event.name, 120)}, ` +\n        `@body = ${sqlString(text, 1000)}, @intent = ${sqlString(parsed.intent, 20)};`,\n      action,\n    },\n  };\n}\n\nreturn { json: parseIntent($json.body ?? $json) };"
+      }
+    },
+    {
+      "id": "register-message",
+      "name": "Register message",
+      "type": "n8n-nodes-base.microsoftSql",
+      "typeVersion": 1.1,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql.register }}"
+      },
+      "credentials": {
+        "microsoftSql": {
+          "id": "m4rkbot-sql",
+          "name": "M4rkBot SQL Server"
+        }
+      }
+    },
+    {
+      "id": "route",
+      "name": "Route by intent",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 6,
+        "output": "={{ $json.is_new ? $('Parse intent').first().json.route : 5 }}"
+      }
+    },
+    {
+      "id": "menu",
+      "name": "Menu",
+      "type": "n8n-nodes-base.microsoftSql",
+      "typeVersion": 1.1,
+      "position": [
+        900,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $('Parse intent').first().json.sql.action }}"
+      },
+      "credentials": {
+        "microsoftSql": {
+          "id": "m4rkbot-sql",
+          "name": "M4rkBot SQL Server"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "create-order",
+      "name": "Create order",
+      "type": "n8n-nodes-base.microsoftSql",
+      "typeVersion": 1.1,
+      "position": [
+        900,
+        150
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $('Parse intent').first().json.sql.action }}"
+      },
+      "credentials": {
+        "microsoftSql": {
+          "id": "m4rkbot-sql",
+          "name": "M4rkBot SQL Server"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "order-status",
+      "name": "Order status",
+      "type": "n8n-nodes-base.microsoftSql",
+      "typeVersion": 1.1,
+      "position": [
+        900,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $('Parse intent').first().json.sql.action }}"
+      },
+      "credentials": {
+        "microsoftSql": {
+          "id": "m4rkbot-sql",
+          "name": "M4rkBot SQL Server"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "cancel-order",
+      "name": "Cancel order",
+      "type": "n8n-nodes-base.microsoftSql",
+      "typeVersion": 1.1,
+      "position": [
+        900,
+        450
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $('Parse intent').first().json.sql.action }}"
+      },
+      "credentials": {
+        "microsoftSql": {
+          "id": "m4rkbot-sql",
+          "name": "M4rkBot SQL Server"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "build-reply",
+      "name": "Build reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1140,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// n8n Code node \"Build reply\" (mode: Run Once for All Items).\n// Input: the rows returned by the SQL Server branch (or nothing for \"help\").\n// Output: one item with the WhatsApp reply text and the SQL that stores it.\n\nfunction brl(cents) {\n  return 'R$ ' + (Number(cents) / 100).toFixed(2).replace('.', ',');\n}\n\nconst STATUS_LABEL = {\n  recebido: 'recebido',\n  em_preparo: 'em preparo',\n  pronto: 'pronto para retirada',\n  cancelado: 'cancelado',\n};\n\nconst HELP =\n  'Posso ajudar com:\\n' +\n  '• *menu* para ver o cardápio\\n' +\n  '• *pedido 2 pão de queijo* para pedir\\n' +\n  '• *status* ou *status 12* para acompanhar\\n' +\n  '• *cancelar 12* para cancelar um pedido recebido';\n\nfunction buildReply(ctx, rows) {\n  const data = (rows ?? []).filter((r) => r && Object.keys(r).length > 0);\n  const first = data[0] ?? {};\n  let reply;\n\n  switch (ctx.intent) {\n    case 'menu': {\n      const greeting = ctx.name ? `Olá, ${String(ctx.name).split(' ')[0]}!` : 'Olá!';\n      const lines = data.map((p) => `• ${p.name} (${p.sku}): ${brl(p.price_cents)}`);\n      reply = `${greeting} Este é o cardápio de hoje:\\n${lines.join('\\n')}\\n\\nPara pedir, envie por exemplo: *pedido 2 pão de queijo*`;\n      break;\n    }\n    case 'order':\n      if (first.ok === true || first.ok === 1) {\n        reply =\n          `Pedido #${first.order_id} recebido: ${first.quantity}x ${first.product}, ` +\n          `total ${brl(first.total_cents)}. Envie *status ${first.order_id}* para acompanhar.`;\n      } else if (first.reason === 'invalid_quantity') {\n        reply = 'A quantidade precisa ser de 1 a 50 unidades.';\n      } else {\n        reply = `Não encontrei \"${ctx.product_query}\" no cardápio. Envie *menu* para ver as opções.`;\n      }\n      break;\n    case 'status':\n      reply = first.order_id\n        ? `Pedido #${first.order_id}: ${STATUS_LABEL[first.status] ?? first.status}, total ${brl(first.total_cents)}.`\n        : ctx.order_id\n          ? `Não encontrei o pedido #${ctx.order_id} neste número.`\n          : 'Você ainda não tem pedidos. Envie *menu* para começar.';\n      break;\n    case 'cancel':\n      if (first.ok === true || first.ok === 1) reply = `Pedido #${first.order_id} cancelado.`;\n      else if (first.reason === 'not_found') reply = `Não encontrei o pedido #${ctx.order_id} neste número.`;\n      else {\n        const status = String(first.reason ?? '').replace('status_', '');\n        reply = `O pedido #${ctx.order_id} não pode mais ser cancelado (status: ${STATUS_LABEL[status] ?? status}).`;\n      }\n      break;\n    default:\n      reply = HELP;\n  }\n\n  const sql = (v) => String(v).replace(/\\{\\{/g, '{ {').replace(/\\}\\}/g, '} }').replace(/'/g, \"''\");\n  const escaped = sql(reply.slice(0, 2000));\n  const messageId = sql(String(ctx.message_id).slice(0, 128));\n  return {\n    message_id: ctx.message_id,\n    to: ctx.wa_id,\n    intent: ctx.intent,\n    reply,\n    sql_save: `EXEC dbo.usp_save_reply @message_id = N'${messageId}', @reply = N'${escaped}';`,\n  };\n}\n\nconst ctx = $('Parse intent').first().json;\nreturn [{ json: buildReply(ctx, $input.all().map((i) => i.json)) }];"
+      }
+    },
+    {
+      "id": "respond",
+      "name": "Respond to gateway",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1360,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"message_id\": $json.message_id, \"to\": $json.to, \"intent\": $json.intent, \"reply\": $json.reply } }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "save-reply",
+      "name": "Save reply",
+      "type": "n8n-nodes-base.microsoftSql",
+      "typeVersion": 1.1,
+      "position": [
+        1580,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql_save }}"
+      },
+      "credentials": {
+        "microsoftSql": {
+          "id": "m4rkbot-sql",
+          "name": "M4rkBot SQL Server"
+        }
+      }
+    },
+    {
+      "id": "respond-duplicate",
+      "name": "Respond duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        900,
+        620
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"duplicate\": true, \"reply\": null } }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "WhatsApp inbound": {
+      "main": [
+        [
+          {
+            "node": "Parse intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse intent": {
+      "main": [
+        [
+          {
+            "node": "Register message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Register message": {
+      "main": [
+        [
+          {
+            "node": "Route by intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by intent": {
+      "main": [
+        [
+          {
+            "node": "Menu",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create order",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Order status",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Cancel order",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Menu": {
+      "main": [
+        [
+          {
+            "node": "Build reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create order": {
+      "main": [
+        [
+          {
+            "node": "Build reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Order status": {
+      "main": [
+        [
+          {
+            "node": "Build reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cancel order": {
+      "main": [
+        [
+          {
+            "node": "Build reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build reply": {
+      "main": [
+        [
+          {
+            "node": "Respond to gateway",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond to gateway": {
+      "main": [
+        [
+          {
+            "node": "Save reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

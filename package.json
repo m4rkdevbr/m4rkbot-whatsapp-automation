@@ -1,0 +1,10 @@
+{
+  "name": "m4rkbot-n8n",
+  "private": true,
+  "description": "Tests for the n8n Code node logic",
+  "scripts": {
+    "test": "node --test n8n/test/*.test.js",
+    "build": "node n8n/build-workflow.js",
+    "check": "node n8n/build-workflow.js --check"
+  }
+}

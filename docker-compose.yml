@@ -1,0 +1,58 @@
+# Local stack: SQL Server + schema, n8n with the workflow imported and active, and the gateway.
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-M4rkBot!Dev2026}
+    ports: ["1433:1433"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' || exit 1"]
+      interval: 5s
+      retries: 30
+
+  # Applies sql/*.sql once SQL Server is up, then exits.
+  db-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      mssql: { condition: service_healthy }
+    environment:
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-M4rkBot!Dev2026}
+    volumes: ["./sql:/sql:ro"]
+    entrypoint:
+      - /bin/sh
+      - -c
+      - for f in /sql/*.sql; do /opt/mssql-tools18/bin/sqlcmd -C -b -S mssql -U sa -P "$$MSSQL_SA_PASSWORD" -i "$$f" || exit 1; done
+
+  n8n:
+    image: n8nio/n8n:1.123.103
+    depends_on:
+      db-init: { condition: service_completed_successfully }
+    environment:
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-local-dev-only-change-me}
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_SECURE_COOKIE: "false"
+      M4RKBOT_SQL_HOST: mssql
+      M4RKBOT_SQL_PASSWORD: ${MSSQL_SA_PASSWORD:-M4rkBot!Dev2026}
+      M4RKBOT_N8N_TOKEN: ${M4RKBOT_N8N_TOKEN:-local-dev-token}
+    volumes:
+      - ./n8n:/opt/m4rkbot:ro
+      - n8n_data:/home/node/.n8n
+    entrypoint: ["/bin/sh", "/opt/m4rkbot/entrypoint.sh"]
+    ports: ["5678:5678"]
+
+  gateway:
+    build: .
+    depends_on: [n8n]
+    environment:
+      M4RKBOT_N8N_WEBHOOK_URL: http://n8n:5678/webhook/m4rkbot/inbound
+      M4RKBOT_N8N_TOKEN: ${M4RKBOT_N8N_TOKEN:-local-dev-token}
+      M4RKBOT_VERIFY_TOKEN: ${M4RKBOT_VERIFY_TOKEN:-change-me}
+      M4RKBOT_APP_SECRET: ${M4RKBOT_APP_SECRET:-change-me}
+      M4RKBOT_SEND_MODE: ${M4RKBOT_SEND_MODE:-dry_run}
+      M4RKBOT_WHATSAPP_TOKEN: ${M4RKBOT_WHATSAPP_TOKEN:-}
+      M4RKBOT_PHONE_NUMBER_ID: ${M4RKBOT_PHONE_NUMBER_ID:-}
+    ports: ["8000:8000"]
+
+volumes:
+  n8n_data:
